@@ -32,6 +32,7 @@ local UserInputService = game:GetService("UserInputService")
 local Lighting = game:GetService("Lighting")
 local TweenService = game:GetService("TweenService")
 local ProximityPromptService = game:GetService("ProximityPromptService")
+local CollectionService = game:GetService("CollectionService")
 
 local player = Players.LocalPlayer
 
@@ -2153,6 +2154,7 @@ local AIM_DEFAULTS = {
 	AimFOV = 150, -- pixels around the crosshair
 	AimRange = 300, -- studs
 	AimSmooth = 0.35, -- 0 = snap, closer to 1 = slower
+	AimMinHP = 0, -- skip zombies at or below this HP (games that 'down' at low HP)
 }
 
 state.AutoAim = false
@@ -2162,6 +2164,7 @@ state.AimShowFOV = true
 state.AimFOV = AIM_DEFAULTS.AimFOV
 state.AimRange = AIM_DEFAULTS.AimRange
 state.AimSmooth = AIM_DEFAULTS.AimSmooth
+state.AimMinHP = AIM_DEFAULTS.AimMinHP
 
 local aimTerms = { AIM_DEFAULTS.Terms }
 local aimPartName = AIM_DEFAULTS.Part
@@ -2200,6 +2203,67 @@ local function matchesAimTerms(model)
 	return false
 end
 
+-- A zombie that died once is a corpse for good, even if its Health is
+-- later refilled or its body lies on the ground as a ragdoll.
+local deadHumanoids = setmetatable({}, { __mode = "k" })
+
+-- Flags games use for a zombie that is down / knocked out / ragdolled.
+local DOWN_FLAGS = { "dead", "isdead", "downed", "isdowned", "knocked", "knockeddown", "ko", "ragdoll", "ragdolled", "isragdoll", "corpse" }
+local DOWN_SET = {}
+for _, flag in ipairs(DOWN_FLAGS) do
+	DOWN_SET[flag] = true
+end
+local CORPSE_WORDS = { "corpse", "dead", "ragdoll" }
+
+local function hasDownFlag(inst)
+	for name, value in pairs(inst:GetAttributes()) do
+		if DOWN_SET[string.lower(name)] and value == true then
+			return true
+		end
+	end
+	for _, child in ipairs(inst:GetChildren()) do
+		if child:IsA("BoolValue") and child.Value and DOWN_SET[string.lower(child.Name)] then
+			return true
+		end
+	end
+	for _, tag in ipairs(CollectionService:GetTags(inst)) do
+		if DOWN_SET[string.lower(tag)] then
+			return true
+		end
+	end
+	return false
+end
+
+-- Still a living, standing zombie worth aiming at?
+local function isAliveZombie(model, hum)
+	if not hum or deadHumanoids[hum] then
+		return false
+	end
+	if hum.Health <= 0 or hum.Health <= state.AimMinHP then
+		return false
+	end
+	local st = hum:GetState()
+	if st == Enum.HumanoidStateType.Dead or st == Enum.HumanoidStateType.Physics then
+		return false
+	end
+	-- corpses usually lose their root part, or get renamed / moved to a
+	-- "Corpses" / "DeadBodies" folder
+	if not model:FindFirstChild("HumanoidRootPart") and not model.PrimaryPart then
+		return false
+	end
+	local lname = string.lower(model.Name)
+	local lparent = model.Parent and string.lower(model.Parent.Name) or ""
+	for _, word in ipairs(CORPSE_WORDS) do
+		if string.find(lname, word, 1, true) or string.find(lparent, word, 1, true) then
+			return false
+		end
+	end
+	if hasDownFlag(model) or hasDownFlag(hum) then
+		return false
+	end
+	return true
+end
+
 -- Never a player: not ours, not anyone else's.
 local function isNpcModel(model)
 	if not (model and model:IsA("Model")) then
@@ -2228,9 +2292,22 @@ end
 
 -- Keep a running list of humanoids instead of sweeping the whole map
 -- every frame.
+local function markDead(hum)
+	deadHumanoids[hum] = true
+	if aimTarget and aimTarget == hum.Parent then
+		aimTarget = nil -- switch to the next zombie on the very next frame
+	end
+end
+
 local function trackHumanoid(inst)
 	if inst:IsA("Humanoid") then
 		aimCandidates[inst] = true
+		if inst.Health <= 0 then
+			deadHumanoids[inst] = true
+		end
+		inst.Died:Connect(function()
+			markDead(inst)
+		end)
 	end
 end
 
@@ -2307,7 +2384,7 @@ end
 -- Is this zombie still a valid lock? Returns its aim part and screen distance.
 local function scoreTarget(cam, model, myPos)
 	local hum = model:FindFirstChildOfClass("Humanoid")
-	if not hum or hum.Health <= 0 or not model:IsDescendantOf(workspace) then
+	if not model:IsDescendantOf(workspace) or not isAliveZombie(model, hum) then
 		return nil
 	end
 	local part = aimPartOf(model)
@@ -2336,7 +2413,7 @@ local function findTarget(cam, myPos)
 	local best, bestPart, bestOffset = nil, nil, math.huge
 	for hum in pairs(aimCandidates) do
 		local model = hum.Parent
-		if hum.Health > 0 and isNpcModel(model) and matchesAimTerms(model) then
+		if not deadHumanoids[hum] and hum.Health > 0 and isNpcModel(model) and matchesAimTerms(model) then
 			local part, offset = scoreTarget(cam, model, myPos)
 			if part and offset < bestOffset then
 				best, bestPart, bestOffset = model, part, offset
@@ -2463,6 +2540,9 @@ end)
 numberRow(aimPage, 5, "Aim FOV (px)", "AimFOV", 20, 800, 10, 0, paintFovCircle)
 numberRow(aimPage, 6, "Aim Range", "AimRange", 10, 3000, 25, 0, nil)
 numberRow(aimPage, 7, "Smooth", "AimSmooth", 0, 0.95, 0.05, 2, nil)
+numberRow(aimPage, 10, "Skip HP <=", "AimMinHP", 0, 1000, 5, 0, function()
+	aimTarget = nil
+end)
 
 local aimTermsBox = textRow(aimPage, 8, "Zombie name", AIM_DEFAULTS.Terms, "zombie, ghoul (blank = all NPC)", function(text)
 	aimTerms = parseAimTerms(text)
@@ -2482,6 +2562,7 @@ local function resetAutoAim()
 	state.AimFOV = AIM_DEFAULTS.AimFOV
 	state.AimRange = AIM_DEFAULTS.AimRange
 	state.AimSmooth = AIM_DEFAULTS.AimSmooth
+	state.AimMinHP = AIM_DEFAULTS.AimMinHP
 	setAimHold(true)
 	setAimWallCheck(true)
 	setAimShowFOV(true)
