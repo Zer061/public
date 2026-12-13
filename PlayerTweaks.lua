@@ -1,13 +1,15 @@
 --[[
 	Player Tweaks Panel  (compact / tabbed)
 	---------------------------------------
-	A LocalScript with a small draggable GUI split into four tabs (each page scrolls if it overflows):
+	A LocalScript with a small draggable GUI split into five tabs (each page scrolls if it overflows):
 
 		MOVE    WalkSpeed, Jump, Fly + Fly Speed, Noclip, Fast Attack
 		VIEW    Field of View, Fullbright, ESP on other players
 		KEY     Object ESP: terms, scan rate, range, then
 		        Auto Move + delay, Go to nearest, Instant Prompt,
 		        Auto Rescue (rescue N NPCs then zipline out, loop)
+		AIM     Zombie Auto Aim: lock camera on the NPC zombie nearest the
+		        crosshair (FOV circle, range, smooth, wall check, hold RMB)
 		OPT     Hotkeys, UI Scale (resize the panel), Unload
 
 	WHERE TO PUT IT:
@@ -19,6 +21,7 @@
 		F  fly (Space up, LeftCtrl down)   B  fullbright
 		V  player ESP                      K  key ESP
 		[ ]  narrow / wide FOV             Delete x2  unload script
+		X  zombie auto aim
 
 	Works on PC and mobile. Settings survive respawn.
 --]]
@@ -46,6 +49,8 @@ do
 	if type(previous) == "function" then
 		pcall(previous)
 	end
+	-- the auto-aim camera hook is bound by name, so it can always be removed
+	pcall(RunService.UnbindFromRenderStep, RunService, "PlayerTweaksAutoAim")
 
 	-- Fallback for executors that sandbox _G: at least remove the old UI
 	-- and the old range disc so nothing stale is left on screen.
@@ -369,7 +374,7 @@ local function createTab(order, name)
 	local button = Instance.new("TextButton")
 	button.Name = name .. "Tab"
 	button.LayoutOrder = order
-	button.Size = UDim2.new(1 / 4, -3, 1, 0)
+	button.Size = UDim2.new(1 / 5, -4, 1, 0)
 	button.BackgroundColor3 = THEME.panel
 	button.Text = name
 	button.TextColor3 = THEME.muted
@@ -2125,6 +2130,374 @@ do
 end
 
 --------------------------------------------------------------------
+-- AIM TAB: ZOMBIE AUTO AIM
+--   Turns the camera toward the zombie closest to the crosshair. Only
+--   NPC models are picked: anything that belongs to a real player is
+--   always skipped, so this never aims at other people.
+--
+--   A target is a Model with a living Humanoid whose own name, or the
+--   name of a folder it sits in, matches one of the terms (default
+--   "zombie"). Leave the terms box empty to accept every NPC.
+--
+--   The camera is turned every frame just after the game's own camera
+--   script, so first person / shift-lock guns shoot where you look.
+--   A game that aims from the mouse cursor in free third person, or
+--   checks hits on the server, may not follow the camera.
+--------------------------------------------------------------------
+
+local AIM_BIND = "PlayerTweaksAutoAim"
+
+local AIM_DEFAULTS = {
+	Terms = "zombie",
+	Part = "Head",
+	AimFOV = 150, -- pixels around the crosshair
+	AimRange = 300, -- studs
+	AimSmooth = 0.35, -- 0 = snap, closer to 1 = slower
+}
+
+state.AutoAim = false
+state.AimHold = true -- only aim while the right mouse button is held (PC)
+state.AimWallCheck = true
+state.AimShowFOV = true
+state.AimFOV = AIM_DEFAULTS.AimFOV
+state.AimRange = AIM_DEFAULTS.AimRange
+state.AimSmooth = AIM_DEFAULTS.AimSmooth
+
+local aimTerms = { AIM_DEFAULTS.Terms }
+local aimPartName = AIM_DEFAULTS.Part
+local aimTarget = nil -- Model currently locked
+local aimCandidates = {} -- Humanoid -> true (NPC humanoids seen in workspace)
+
+local aimPage = createTab(5, "AIM")
+
+local function parseAimTerms(text)
+	local list = {}
+	for word in string.gmatch(string.lower(text), "[^,]+") do
+		word = string.gsub(word, "^%s+", "")
+		word = string.gsub(word, "%s+$", "")
+		if word ~= "" then
+			table.insert(list, word)
+		end
+	end
+	return list
+end
+
+-- Name of the model or of any folder above it (e.g. workspace.Zombies.Model).
+local function matchesAimTerms(model)
+	if #aimTerms == 0 then
+		return true
+	end
+	local node = model
+	while node and node ~= workspace do
+		local name = string.lower(node.Name)
+		for _, term in ipairs(aimTerms) do
+			if string.find(name, term, 1, true) then
+				return true
+			end
+		end
+		node = node.Parent
+	end
+	return false
+end
+
+-- Never a player: not ours, not anyone else's.
+local function isNpcModel(model)
+	if not (model and model:IsA("Model")) then
+		return false
+	end
+	if model == player.Character then
+		return false
+	end
+	if Players:GetPlayerFromCharacter(model) then
+		return false
+	end
+	return true
+end
+
+local function aimPartOf(model)
+	local part = model:FindFirstChild(aimPartName)
+	if part and part:IsA("BasePart") then
+		return part
+	end
+	part = model:FindFirstChild("Head") or model:FindFirstChild("HumanoidRootPart") or model.PrimaryPart
+	if part and part:IsA("BasePart") then
+		return part
+	end
+	return nil
+end
+
+-- Keep a running list of humanoids instead of sweeping the whole map
+-- every frame.
+local function trackHumanoid(inst)
+	if inst:IsA("Humanoid") then
+		aimCandidates[inst] = true
+	end
+end
+
+for _, inst in ipairs(workspace:GetDescendants()) do
+	trackHumanoid(inst)
+end
+bind(workspace.DescendantAdded, trackHumanoid)
+bind(workspace.DescendantRemoving, function(inst)
+	if aimCandidates[inst] then
+		aimCandidates[inst] = nil
+	end
+end)
+
+-- FOV circle in the middle of the screen
+local fovCircle = Instance.new("Frame")
+fovCircle.Name = "AimFOVCircle"
+fovCircle.AnchorPoint = Vector2.new(0.5, 0.5)
+fovCircle.Position = UDim2.fromScale(0.5, 0.5)
+fovCircle.BackgroundTransparency = 1
+fovCircle.Visible = false
+fovCircle.Parent = gui
+corner(fovCircle, 9999)
+stroke(fovCircle, THEME.enemy, 1.5)
+
+local aimTag = Instance.new("TextLabel")
+aimTag.Name = "AimTarget"
+aimTag.AnchorPoint = Vector2.new(0.5, 0)
+aimTag.Size = UDim2.fromOffset(220, 16)
+aimTag.BackgroundTransparency = 1
+aimTag.Font = Enum.Font.GothamBold
+aimTag.TextSize = 12
+aimTag.TextColor3 = THEME.enemy
+aimTag.TextStrokeTransparency = 0.4
+aimTag.Text = ""
+aimTag.Visible = false
+aimTag.Parent = gui
+
+local aimHighlight = Instance.new("Highlight")
+aimHighlight.Name = "AimHighlight"
+aimHighlight.FillColor = THEME.enemy
+aimHighlight.OutlineColor = THEME.enemy
+aimHighlight.FillTransparency = 0.6
+aimHighlight.OutlineTransparency = 0
+aimHighlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+aimHighlight.Enabled = false
+aimHighlight.Parent = gui
+
+local function paintFovCircle()
+	local d = state.AimFOV * 2
+	fovCircle.Size = UDim2.fromOffset(d, d)
+	fovCircle.Visible = state.AutoAim and state.AimShowFOV
+	aimTag.Position = UDim2.new(0.5, 0, 0.5, state.AimFOV + 6)
+end
+
+local aimRayParams = RaycastParams.new()
+aimRayParams.FilterType = Enum.RaycastFilterType.Exclude
+aimRayParams.IgnoreWater = true
+
+local function isVisible(cam, part, model)
+	if not state.AimWallCheck then
+		return true
+	end
+	local ignore = { model }
+	if player.Character then
+		table.insert(ignore, player.Character)
+	end
+	aimRayParams.FilterDescendantsInstances = ignore
+	local origin = cam.CFrame.Position
+	local hit = workspace:Raycast(origin, part.Position - origin, aimRayParams)
+	-- see-through parts (glass, invisible walls) do not count as cover
+	return hit == nil or hit.Instance.Transparency >= 0.9 or not hit.Instance.CanCollide
+end
+
+-- Is this zombie still a valid lock? Returns its aim part and screen distance.
+local function scoreTarget(cam, model, myPos)
+	local hum = model:FindFirstChildOfClass("Humanoid")
+	if not hum or hum.Health <= 0 or not model:IsDescendantOf(workspace) then
+		return nil
+	end
+	local part = aimPartOf(model)
+	if not part then
+		return nil
+	end
+	if myPos and (part.Position - myPos).Magnitude > state.AimRange then
+		return nil
+	end
+	local screen, onScreen = cam:WorldToViewportPoint(part.Position)
+	if not onScreen or screen.Z <= 0 then
+		return nil
+	end
+	local center = cam.ViewportSize / 2
+	local offset = (Vector2.new(screen.X, screen.Y) - center).Magnitude
+	if offset > state.AimFOV then
+		return nil
+	end
+	if not isVisible(cam, part, model) then
+		return nil
+	end
+	return part, offset
+end
+
+local function findTarget(cam, myPos)
+	local best, bestPart, bestOffset = nil, nil, math.huge
+	for hum in pairs(aimCandidates) do
+		local model = hum.Parent
+		if hum.Health > 0 and isNpcModel(model) and matchesAimTerms(model) then
+			local part, offset = scoreTarget(cam, model, myPos)
+			if part and offset < bestOffset then
+				best, bestPart, bestOffset = model, part, offset
+			end
+		end
+	end
+	return best, bestPart
+end
+
+local function clearAimTarget()
+	aimTarget = nil
+	aimHighlight.Adornee = nil
+	aimHighlight.Enabled = false
+	aimTag.Visible = false
+end
+
+local function aimWanted()
+	if not state.AimHold then
+		return true
+	end
+	-- touch screens have no right mouse button: aim all the time there
+	if UserInputService.TouchEnabled and not UserInputService.MouseEnabled then
+		return true
+	end
+	return UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton2)
+end
+
+local function aimStep(dt)
+	if not state.AutoAim then
+		return
+	end
+	local cam = workspace.CurrentCamera
+	if not cam then
+		return
+	end
+	if not aimWanted() then
+		clearAimTarget()
+		return
+	end
+
+	local myChar = player.Character
+	local myRoot = myChar and myChar:FindFirstChild("HumanoidRootPart")
+	local myPos = myRoot and myRoot.Position or cam.CFrame.Position
+
+	-- stay on the current zombie while it is still valid, so the lock
+	-- does not jump between two that stand close together
+	local part = nil
+	if aimTarget then
+		part = scoreTarget(cam, aimTarget, myPos)
+		if not part then
+			aimTarget = nil
+		end
+	end
+	if not aimTarget then
+		aimTarget, part = findTarget(cam, myPos)
+	end
+	if not (aimTarget and part) then
+		clearAimTarget()
+		return
+	end
+
+	aimHighlight.Adornee = aimTarget
+	aimHighlight.Enabled = true
+	aimTag.Visible = true
+	aimTag.Text = string.format("%s  [%dm]", aimTarget.Name, math.floor((part.Position - myPos).Magnitude + 0.5))
+
+	local camPos = cam.CFrame.Position
+	local goal = CFrame.lookAt(camPos, part.Position)
+	if state.AimSmooth <= 0 then
+		cam.CFrame = goal
+	else
+		-- frame-rate independent easing
+		local alpha = 1 - state.AimSmooth ^ (dt * 60)
+		cam.CFrame = cam.CFrame:Lerp(goal, math.clamp(alpha, 0.01, 1))
+	end
+end
+
+-- Runs right after the default camera script each frame.
+RunService:BindToRenderStep(AIM_BIND, Enum.RenderPriority.Camera.Value + 1, aimStep)
+
+local aimBtn = toggleButton(aimPage, 1, "Auto Aim")
+
+local function setAutoAim(on)
+	state.AutoAim = on
+	paintToggle(aimBtn, "Auto Aim", on)
+	paintFovCircle()
+	if not on then
+		clearAimTarget()
+	end
+end
+
+aimBtn.Activated:Connect(function()
+	setAutoAim(not state.AutoAim)
+end)
+
+local aimHoldBtn = toggleButton(aimPage, 2, "Hold RMB")
+local function setAimHold(on)
+	state.AimHold = on
+	paintToggle(aimHoldBtn, "Hold RMB", on)
+end
+aimHoldBtn.Activated:Connect(function()
+	setAimHold(not state.AimHold)
+end)
+
+local aimWallBtn = toggleButton(aimPage, 3, "Wall Check")
+local function setAimWallCheck(on)
+	state.AimWallCheck = on
+	paintToggle(aimWallBtn, "Wall Check", on)
+end
+aimWallBtn.Activated:Connect(function()
+	setAimWallCheck(not state.AimWallCheck)
+end)
+
+local aimCircleBtn = toggleButton(aimPage, 4, "Show FOV")
+local function setAimShowFOV(on)
+	state.AimShowFOV = on
+	paintToggle(aimCircleBtn, "Show FOV", on)
+	paintFovCircle()
+end
+aimCircleBtn.Activated:Connect(function()
+	setAimShowFOV(not state.AimShowFOV)
+end)
+
+numberRow(aimPage, 5, "Aim FOV (px)", "AimFOV", 20, 800, 10, 0, paintFovCircle)
+numberRow(aimPage, 6, "Aim Range", "AimRange", 10, 3000, 25, 0, nil)
+numberRow(aimPage, 7, "Smooth", "AimSmooth", 0, 0.95, 0.05, 2, nil)
+
+local aimTermsBox = textRow(aimPage, 8, "Zombie name", AIM_DEFAULTS.Terms, "zombie, ghoul (blank = all NPC)", function(text)
+	aimTerms = parseAimTerms(text)
+	clearAimTarget()
+	return table.concat(aimTerms, ", ")
+end)
+
+local aimPartBox = textRow(aimPage, 9, "Aim part", AIM_DEFAULTS.Part, "Head / HumanoidRootPart", function(text)
+	text = string.gsub(text, "^%s+", "")
+	text = string.gsub(text, "%s+$", "")
+	aimPartName = (text ~= "") and text or AIM_DEFAULTS.Part
+	return aimPartName
+end)
+
+local function resetAutoAim()
+	setAutoAim(false)
+	state.AimFOV = AIM_DEFAULTS.AimFOV
+	state.AimRange = AIM_DEFAULTS.AimRange
+	state.AimSmooth = AIM_DEFAULTS.AimSmooth
+	setAimHold(true)
+	setAimWallCheck(true)
+	setAimShowFOV(true)
+	aimTerms = { AIM_DEFAULTS.Terms }
+	aimTermsBox.Text = AIM_DEFAULTS.Terms
+	aimPartName = AIM_DEFAULTS.Part
+	aimPartBox.Text = AIM_DEFAULTS.Part
+	paintFovCircle()
+end
+
+setAimHold(state.AimHold)
+setAimWallCheck(state.AimWallCheck)
+setAimShowFOV(state.AimShowFOV)
+paintFovCircle()
+
+--------------------------------------------------------------------
 -- FOOTER: hotkey hint + reset
 --------------------------------------------------------------------
 
@@ -2208,6 +2581,7 @@ local HOTKEYS = {
 	{ id = "ESP", chip = "V esp", codes = { Enum.KeyCode.V } },
 	{ id = "KeyESP", chip = "K key", codes = { Enum.KeyCode.K } },
 	{ id = "FOV", chip = "[ ] fov", codes = { Enum.KeyCode.LeftBracket, Enum.KeyCode.RightBracket } },
+	{ id = "Aim", chip = "X aim", codes = { Enum.KeyCode.X } },
 	{ id = "Unload", chip = "Del unload", codes = { Enum.KeyCode.Delete } },
 }
 
@@ -2280,7 +2654,7 @@ for order, binding in ipairs(HOTKEYS) do
 	end)
 end
 
-local HOTKEY_HINT_ON = "RShift menu, F fly, N noclip, B bright,\nV esp, K key, [ ] fov, Del x2 unload"
+local HOTKEY_HINT_ON = "RShift menu, F fly, N noclip, B bright, V esp,\nK key, X aim, [ ] fov, Del x2 unload"
 local HOTKEY_HINT_OFF = "Hotkeys are OFF\nenable them in the OPT tab"
 
 local function setHotkeys(on)
@@ -2346,6 +2720,8 @@ resetBtn.Activated:Connect(function()
 	setUIScale(DEFAULTS.UIScale)
 end)
 
+resetBtn.Activated:Connect(resetAutoAim)
+
 --------------------------------------------------------------------
 -- UNLOAD: put the game back the way it was and remove the script
 --------------------------------------------------------------------
@@ -2397,6 +2773,8 @@ local function unloadScript()
 	setESP(false)
 	setKeyESP(false)
 	setInstantPrompt(false)
+	setAutoAim(false)
+	RunService:UnbindFromRenderStep(AIM_BIND)
 
 	-- 2. hand the camera back to the game
 	if fovOverride then
@@ -2470,6 +2848,8 @@ bind(UserInputService.InputBegan, function(input, processed)
 		setFOV(state.FOV - 5)
 	elseif code == Enum.KeyCode.RightBracket and hotkeyActive("FOV") then
 		setFOV(state.FOV + 5)
+	elseif code == Enum.KeyCode.X and hotkeyActive("Aim") then
+		setAutoAim(not state.AutoAim)
 	elseif code == Enum.KeyCode.Delete and hotkeyActive("Unload") then
 		pressUnload()
 	end
