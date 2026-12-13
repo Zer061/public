@@ -2165,6 +2165,7 @@ state.AimFOV = AIM_DEFAULTS.AimFOV
 state.AimRange = AIM_DEFAULTS.AimRange
 state.AimSmooth = AIM_DEFAULTS.AimSmooth
 state.AimMinHP = AIM_DEFAULTS.AimMinHP
+state.AimSkipLying = true -- ignore bodies lying flat on the ground
 
 local aimTerms = { AIM_DEFAULTS.Terms }
 local aimPartName = AIM_DEFAULTS.Part
@@ -2234,21 +2235,106 @@ local function hasDownFlag(inst)
 	return false
 end
 
--- Still a living, standing zombie worth aiming at?
-local function isAliveZombie(model, hum)
-	if not hum or deadHumanoids[hum] then
+-- Remember every zombie that died: the humanoid, the model, and where it
+-- fell. Many games leave the body behind, or swap it for a cloned corpse
+-- model with a fresh Humanoid, so the corpse must stay blacklisted.
+local deadModels = setmetatable({}, { __mode = "k" })
+local deathSpots = {} -- { pos = Vector3, t = os.clock() }
+local DEATH_SPOT_RADIUS = 8 -- studs
+local DEATH_SPOT_TIME = 6 -- seconds a fresh body at that spot counts as a corpse
+
+local function rootOf(model)
+	local root = model:FindFirstChild("HumanoidRootPart") or model.PrimaryPart or model:FindFirstChild("Torso") or model:FindFirstChild("UpperTorso")
+	if root and root:IsA("BasePart") then
+		return root
+	end
+	return nil
+end
+
+local function markDead(hum, model)
+	model = model or (hum and hum.Parent)
+	if hum then
+		deadHumanoids[hum] = true
+	end
+	if model then
+		deadModels[model] = true
+		local root = rootOf(model)
+		if root then
+			table.insert(deathSpots, { pos = root.Position, t = os.clock() })
+			if #deathSpots > 64 then
+				table.remove(deathSpots, 1)
+			end
+		end
+	end
+	if aimTarget and aimTarget == model then
+		aimTarget = nil -- switch to the next zombie on the very next frame
+	end
+end
+
+local function nearRecentDeath(model)
+	local root = rootOf(model)
+	if not root then
 		return false
 	end
-	if hum.Health <= 0 or hum.Health <= state.AimMinHP then
+	local now = os.clock()
+	for _, spot in ipairs(deathSpots) do
+		if now - spot.t <= DEATH_SPOT_TIME and (spot.pos - root.Position).Magnitude <= DEATH_SPOT_RADIUS then
+			return true
+		end
+	end
+	return false
+end
+
+-- Many games keep their own HP (an attribute or a NumberValue called
+-- Health / HP) and leave Humanoid.Health alone. Use the lowest one found.
+local HEALTH_NAMES = { health = true, hp = true, currenthealth = true, curhealth = true, hitpoints = true }
+
+local function readHealth(model, hum)
+	local hp, maxHp = hum.Health, hum.MaxHealth
+	local function consider(value)
+		if type(value) == "number" and value < hp then
+			hp = value
+		end
+	end
+	for _, inst in ipairs({ model, hum }) do
+		for name, value in pairs(inst:GetAttributes()) do
+			if HEALTH_NAMES[string.lower(name)] then
+				consider(value)
+			end
+		end
+		for _, child in ipairs(inst:GetChildren()) do
+			if (child:IsA("NumberValue") or child:IsA("IntValue")) and HEALTH_NAMES[string.lower(child.Name)] then
+				consider(child.Value)
+			end
+		end
+	end
+	return hp, maxHp
+end
+
+-- Still a living, standing zombie worth aiming at?
+local function isAliveZombie(model, hum)
+	if not hum or deadHumanoids[hum] or deadModels[model] then
+		return false
+	end
+	local hp = readHealth(model, hum)
+	if hp <= 0 then
+		markDead(hum, model) -- blacklist the body for good
+		return false
+	end
+	if hp <= state.AimMinHP then
 		return false
 	end
 	local st = hum:GetState()
 	if st == Enum.HumanoidStateType.Dead or st == Enum.HumanoidStateType.Physics then
+		markDead(hum, model)
 		return false
 	end
-	-- corpses usually lose their root part, or get renamed / moved to a
-	-- "Corpses" / "DeadBodies" folder
-	if not model:FindFirstChild("HumanoidRootPart") and not model.PrimaryPart then
+	local root = rootOf(model)
+	if not root then
+		return false
+	end
+	-- a body lying flat on the ground is a corpse, not a walker
+	if state.AimSkipLying and root.CFrame.UpVector.Y < 0.45 then
 		return false
 	end
 	local lname = string.lower(model.Name)
@@ -2262,6 +2348,35 @@ local function isAliveZombie(model, hum)
 		return false
 	end
 	return true
+end
+
+local function trackHumanoid(inst)
+	if not inst:IsA("Humanoid") then
+		return
+	end
+	aimCandidates[inst] = true
+	if inst.Health <= 0 then
+		markDead(inst)
+	end
+	inst.Died:Connect(function()
+		markDead(inst)
+	end)
+	inst.HealthChanged:Connect(function(hp)
+		if hp <= 0 then
+			markDead(inst)
+		end
+	end)
+	-- a body that pops up right where a zombie just died is its corpse clone
+	task.delay(0.2, function()
+		local model = inst.Parent
+		if model and model:IsA("Model") and not deadModels[model] and nearRecentDeath(model) then
+			local root = rootOf(model)
+			-- only if it is not walking around
+			if root and root.AssemblyLinearVelocity.Magnitude < 2 then
+				markDead(inst, model)
+			end
+		end
+	end)
 end
 
 -- Never a player: not ours, not anyone else's.
@@ -2292,25 +2407,6 @@ end
 
 -- Keep a running list of humanoids instead of sweeping the whole map
 -- every frame.
-local function markDead(hum)
-	deadHumanoids[hum] = true
-	if aimTarget and aimTarget == hum.Parent then
-		aimTarget = nil -- switch to the next zombie on the very next frame
-	end
-end
-
-local function trackHumanoid(inst)
-	if inst:IsA("Humanoid") then
-		aimCandidates[inst] = true
-		if inst.Health <= 0 then
-			deadHumanoids[inst] = true
-		end
-		inst.Died:Connect(function()
-			markDead(inst)
-		end)
-	end
-end
-
 for _, inst in ipairs(workspace:GetDescendants()) do
 	trackHumanoid(inst)
 end
@@ -2478,7 +2574,18 @@ local function aimStep(dt)
 	aimHighlight.Adornee = aimTarget
 	aimHighlight.Enabled = true
 	aimTag.Visible = true
-	aimTag.Text = string.format("%s  [%dm]", aimTarget.Name, math.floor((part.Position - myPos).Magnitude + 0.5))
+	local tHum = aimTarget:FindFirstChildOfClass("Humanoid")
+	local hp, maxHp = 0, 0
+	if tHum then
+		hp, maxHp = readHealth(aimTarget, tHum)
+	end
+	aimTag.Text = string.format(
+		"%s  [%dm]  HP %d/%d",
+		aimTarget.Name,
+		math.floor((part.Position - myPos).Magnitude + 0.5),
+		math.floor(hp + 0.5),
+		math.floor(maxHp + 0.5)
+	)
 
 	local camPos = cam.CFrame.Position
 	local goal = CFrame.lookAt(camPos, part.Position)
@@ -2544,6 +2651,17 @@ numberRow(aimPage, 10, "Skip HP <=", "AimMinHP", 0, 1000, 5, 0, function()
 	aimTarget = nil
 end)
 
+local aimLyingBtn = toggleButton(aimPage, 11, "Skip Lying")
+local function setAimSkipLying(on)
+	state.AimSkipLying = on
+	paintToggle(aimLyingBtn, "Skip Lying", on)
+	aimTarget = nil
+end
+aimLyingBtn.Activated:Connect(function()
+	setAimSkipLying(not state.AimSkipLying)
+end)
+setAimSkipLying(state.AimSkipLying)
+
 local aimTermsBox = textRow(aimPage, 8, "Zombie name", AIM_DEFAULTS.Terms, "zombie, ghoul (blank = all NPC)", function(text)
 	aimTerms = parseAimTerms(text)
 	clearAimTarget()
@@ -2563,6 +2681,7 @@ local function resetAutoAim()
 	state.AimRange = AIM_DEFAULTS.AimRange
 	state.AimSmooth = AIM_DEFAULTS.AimSmooth
 	state.AimMinHP = AIM_DEFAULTS.AimMinHP
+	setAimSkipLying(true)
 	setAimHold(true)
 	setAimWallCheck(true)
 	setAimShowFOV(true)
